@@ -15,7 +15,7 @@
 #include <tuple>
 #include <string>
 	
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
 	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -27,10 +27,13 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& cov3D_precomp,
 	const torch::Tensor& viewmatrix,
 	const torch::Tensor& projmatrix,
+	const torch::Tensor& render_mask,
 	const float tan_fovx, 
 	const float tan_fovy,
     const int image_height,
     const int image_width,
+	const float cx,
+	const float cy,
 	const torch::Tensor& sh,
 	const int degree,
 	const torch::Tensor& campos,
@@ -39,6 +42,8 @@ RasterizeGaussiansCUDA(
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
+	const torch::Tensor &tile_indices,
+	const int tile_num,
  	const torch::Tensor& background,
 	const torch::Tensor& means3D,
 	const torch::Tensor& radii,
@@ -52,6 +57,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const float tan_fovx, 
 	const float tan_fovy,
     const torch::Tensor& dL_dout_color,
+    const torch::Tensor& dL_dout_normal,
+    const torch::Tensor& dL_dout_depth,
+    const torch::Tensor& dL_dout_opac,
 	const torch::Tensor& sh,
 	const int degree,
 	const torch::Tensor& campos,
@@ -65,3 +73,47 @@ torch::Tensor markVisible(
 		torch::Tensor& means3D,
 		torch::Tensor& viewmatrix,
 		torch::Tensor& projmatrix);
+
+void PreprocessSurfelsFunctionCUDA(
+    const torch::Tensor& points,
+    const torch::Tensor& rotations,
+	const torch::Tensor& scales,
+	const torch::Tensor& colors,
+    const torch::Tensor& confidence,
+	const torch::Tensor& tic,
+	const torch::Tensor& eta,
+	const torch::Tensor& sigma2,
+	const torch::Tensor& observe_count,
+	const torch::Tensor& error_count,
+	const torch::Tensor& stable_mask,
+	const torch::Tensor& intrinsic,
+    const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const torch::Tensor& frame_vmap,
+    const torch::Tensor& frame_nmap,
+	const torch::Tensor& frame_cmap,
+    const torch::Tensor& frame_dmap,
+    const torch::Tensor& frame_mask,
+	const torch::Tensor& frame_imap,
+	const torch::Tensor& depth_buff,
+	const torch::Tensor& model_vmap,
+	const torch::Tensor& model_nmap,
+	const torch::Tensor& model_mask,
+	const torch::Tensor& inview_mask,
+	const torch::Tensor& surface_mask,
+	const float fusion_dist_thres,
+	const float alpha_p,
+	const float alpha_n
+	);
+
+void ProjectSurfelsToFrameCUDA(
+    const torch::Tensor& points,
+    const torch::Tensor& rotations,
+	const torch::Tensor& stable_mask,
+    const torch::Tensor& intrinsic,
+    const torch::Tensor& viewmatrix,
+    const torch::Tensor& projmatrix,
+	const float& factor,
+    const torch::Tensor& index_map,
+    const torch::Tensor& depth_buffer
+	);

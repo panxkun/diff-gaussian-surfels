@@ -3,7 +3,7 @@
  * GRAPHDECO research group, https://team.inria.fr/graphdeco
  * All rights reserved.
  *
- * This software is free for non-commercial, research and evaluation use 
+ * This software is free for non-commercial, research and evaluation use
  * under the terms of the LICENSE.md file.
  *
  * For inquiries contact  george.drettakis@inria.fr
@@ -35,6 +35,7 @@ namespace CudaRasterizer
 			const int P, int D, int M,
 			const float* background,
 			const int width, int height,
+			const float cx, const float cy,
 			const float* means3D,
 			const float* shs,
 			const float* colors_precomp,
@@ -49,11 +50,20 @@ namespace CudaRasterizer
 			const float tan_fovx, float tan_fovy,
 			const bool prefiltered,
 			float* out_color,
+			float* out_normal,
+			float* out_depth,
+			float* out_opac,
+			const int* render_mask,
+			bool *active_mask,
+			int *tile_indices,
+			int &tile_num,
 			int* radii = nullptr,
 			bool debug = false);
 
 		static void backward(
 			const int P, int D, int M, int R,
+			const int tile_num,
+			const int* tile_indices,
 			const float* background,
 			const int width, int height,
 			const float* means3D,
@@ -71,11 +81,16 @@ namespace CudaRasterizer
 			char* geom_buffer,
 			char* binning_buffer,
 			char* image_buffer,
-			const float* dL_dpix,
+			const float* dL_dpixcolor,
+			const float* dL_dpixnormal,
+			const float* dL_dpixdepth,
+			const float* dL_dpixopac,
 			float* dL_dmean2D,
 			float* dL_dconic,
 			float* dL_dopacity,
 			float* dL_dcolor,
+			float* dL_dnormal,
+			float* dL_ddepth,
 			float* dL_dmean3D,
 			float* dL_dcov3D,
 			float* dL_dsh,

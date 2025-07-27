@@ -20,24 +20,24 @@ def cpu_deep_copy_tuple(input_tuple):
 
 def rasterize_gaussians(
     means3D,
-    means2D,
     sh,
     colors_precomp,
     opacities,
     scales,
     rotations,
     cov3Ds_precomp,
+    tile_mask,
     raster_settings,
 ):
     return _RasterizeGaussians.apply(
         means3D,
-        means2D,
         sh,
         colors_precomp,
         opacities,
         scales,
         rotations,
         cov3Ds_precomp,
+        tile_mask,
         raster_settings,
     )
 
@@ -46,16 +46,15 @@ class _RasterizeGaussians(torch.autograd.Function):
     def forward(
         ctx,
         means3D,
-        means2D,
         sh,
         colors_precomp,
         opacities,
         scales,
         rotations,
         cov3Ds_precomp,
+        tile_mask,
         raster_settings,
     ):
-
         # Restructure arguments the way that the C++ lib expects them
         args = (
             raster_settings.bg, 
@@ -68,10 +67,13 @@ class _RasterizeGaussians(torch.autograd.Function):
             cov3Ds_precomp,
             raster_settings.viewmatrix,
             raster_settings.projmatrix,
+            tile_mask,
             raster_settings.tanfovx,
             raster_settings.tanfovy,
             raster_settings.image_height,
             raster_settings.image_width,
+            raster_settings.cx,
+            raster_settings.cy,
             sh,
             raster_settings.sh_degree,
             raster_settings.campos,
@@ -83,30 +85,35 @@ class _RasterizeGaussians(torch.autograd.Function):
         if raster_settings.debug:
             cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
             try:
-                num_rendered, color, radii, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+                num_rendered, num_tile, color, normal, depth, opac, active_mask, radii, geomBuffer, binningBuffer, imgBuffer, tile_indices = _C.rasterize_gaussians(*args)
             except Exception as ex:
                 torch.save(cpu_args, "snapshot_fw.dump")
                 print("\nAn error occured in forward. Please forward snapshot_fw.dump for debugging.")
                 raise ex
         else:
-            num_rendered, color, radii, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+            num_rendered, num_tile, color, normal, depth, opac, active_mask, radii, geomBuffer, binningBuffer, imgBuffer, tile_indices = _C.rasterize_gaussians(*args)
 
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
-        ctx.save_for_backward(colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer)
-        return color, radii
+        ctx.num_tile = num_tile
+        ctx.save_for_backward(colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, tile_indices)
+        return color, normal, depth, opac, active_mask, radii
 
     @staticmethod
-    def backward(ctx, grad_out_color, _):
+    def backward(ctx, grad_out_color, grad_out_normal, grad_out_depth, grad_out_opac, grad_active_mask, _):
 
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
+        num_tile = ctx.num_tile
         raster_settings = ctx.raster_settings
-        colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
+        colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, tile_indices = ctx.saved_tensors
 
         # Restructure args as C++ method expects them
-        args = (raster_settings.bg,
+        args = (
+                tile_indices,
+                num_tile,
+                raster_settings.bg,
                 means3D, 
                 radii, 
                 colors_precomp, 
@@ -119,6 +126,9 @@ class _RasterizeGaussians(torch.autograd.Function):
                 raster_settings.tanfovx, 
                 raster_settings.tanfovy, 
                 grad_out_color, 
+                grad_out_normal,
+                grad_out_depth,
+                grad_out_opac,
                 sh, 
                 raster_settings.sh_degree, 
                 raster_settings.campos,
@@ -138,17 +148,16 @@ class _RasterizeGaussians(torch.autograd.Function):
                 print("\nAn error occured in backward. Writing snapshot_bw.dump for debugging.\n")
                 raise ex
         else:
-             grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
-
+            grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
         grads = (
             grad_means3D,
-            grad_means2D,
             grad_sh,
             grad_colors_precomp,
             grad_opacities,
             grad_scales,
             grad_rotations,
             grad_cov3Ds_precomp,
+            None,
             None,
         )
 
@@ -167,6 +176,8 @@ class GaussianRasterizationSettings(NamedTuple):
     campos : torch.Tensor
     prefiltered : bool
     debug : bool
+    cx: float
+    cy: float
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):
@@ -184,8 +195,7 @@ class GaussianRasterizer(nn.Module):
             
         return visible
 
-    def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None):
-        
+    def forward(self, means3D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None, tile_mask=None):
         raster_settings = self.raster_settings
 
         if (shs is None and colors_precomp is None) or (shs is not None and colors_precomp is not None):
@@ -209,13 +219,113 @@ class GaussianRasterizer(nn.Module):
         # Invoke C++/CUDA rasterization routine
         return rasterize_gaussians(
             means3D,
-            means2D,
             shs,
             colors_precomp,
             opacities,
             scales, 
             rotations,
             cov3D_precomp,
+            tile_mask,
             raster_settings, 
         )
 
+
+def preprocess_surfels(
+    points, 
+    rotations, 
+    scales,
+    colors,
+    confidence,
+    tic,
+    eta,
+    sigma2,
+    observe_count,
+    error_count,
+    stable_mask,
+    intrinsic, 
+    viewmatrix,
+    projmatrix, 
+    frame_vmap,
+    frame_nmap,
+    frame_cmap,
+    frame_dmap,
+    frame_mask,
+    frame_imap,
+    depth_buff,
+    model_vmap,
+    model_nmap,
+    model_mask,
+    inview_mask,
+    surface_mask,
+    fusion_dist_thres,
+    alpha_p, 
+    alpha_n):
+
+    _C.preprocess_surfels(
+        points, 
+        rotations, 
+        scales,
+        colors,
+        confidence, 
+        tic,
+        eta,
+        sigma2,
+        observe_count,
+        error_count,
+        stable_mask,
+        intrinsic, 
+        viewmatrix,
+        projmatrix, 
+        frame_vmap,
+        frame_nmap,
+        frame_cmap,
+        frame_dmap,
+        frame_mask,
+        frame_imap,
+        depth_buff,
+        model_vmap,
+        model_nmap,
+        model_mask,
+        inview_mask,
+        surface_mask,
+        fusion_dist_thres,
+        alpha_p,
+        alpha_n
+    )
+
+def project_surfels_to_frame(points, rotations, stable_mask, intrinsic, viewmatrix, projmatrix, factor, height, width):
+    """
+    Project the global model's surfels into the current frame and return
+    the closest surfel index for each pixel (index map).
+
+    Args:
+        points: [N, 3] float32 tensor
+        rotations: [N, 4] float32 tensor
+        intrinsic: [4] float32 tensor
+        viewmatrix: [16] float32 tensor
+        projmatrix: [16] float32 tensor
+        image_height, image_width: int
+
+    Returns:
+        index_map: [image_height, image_width] int32 tensor, the closest
+            surfel index for each pixel; -1 indicates no hit.
+    """
+    factor_ht = int(factor * height)
+    factor_wd = int(factor * width)
+
+    index_map = torch.full((factor_ht, factor_wd), -1, dtype=torch.int32).cuda()
+    depth_buf = torch.full((factor_ht, factor_wd), float('inf'), dtype=torch.float32).cuda()
+
+    _C.project_surfels_to_frame(
+        points,
+        rotations,
+        stable_mask,
+        intrinsic,
+        viewmatrix,
+        projmatrix,
+        factor,
+        index_map,
+        depth_buf
+    )
+
+    return index_map, depth_buf

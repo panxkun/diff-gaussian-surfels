@@ -3,7 +3,7 @@
  * GRAPHDECO research group, https://team.inria.fr/graphdeco
  * All rights reserved.
  *
- * This software is free for non-commercial, research and evaluation use 
+ * This software is free for non-commercial, research and evaluation use
  * under the terms of the LICENSE.md file.
  *
  * For inquiries contact  george.drettakis@inria.fr
@@ -14,6 +14,7 @@
 
 #include "config.h"
 #include "stdio.h"
+#include <glm/glm.hpp>
 
 #define BLOCK_SIZE (BLOCK_X * BLOCK_Y)
 #define NUM_WARPS (BLOCK_SIZE/32)
@@ -38,9 +39,9 @@ __device__ const float SH_C3[] = {
 	-0.5900435899266435f
 };
 
-__forceinline__ __device__ float ndc2Pix(float v, int S)
+__forceinline__ __device__ float ndc2Pix(float v, int S, float prcp)
 {
-	return ((v + 1.0) * S - 1.0) * 0.5;
+	return v * S * 0.5 + prcp;
 }
 
 __forceinline__ __device__ void getRect(const float2 p, int max_radius, uint2& rect_min, uint2& rect_max, dim3 grid)
@@ -136,6 +137,18 @@ __forceinline__ __device__ float sigmoid(float x)
 	return 1.0f / (1.0f + expf(-x));
 }
 
+__forceinline__ __device__ bool in_frustum(float& z, float2& coord, const int ht, const int wd){
+	float expand = 0.05;
+	float x0 = -wd * expand;
+	float x1 = wd * (1 + expand);
+	float y0 = -ht * expand;
+	float y1 = ht * (1 + expand);
+	if (z < 0 || coord.x < x0 || coord.x >= x1 || coord.y < y0 || coord.y >= y1)
+		return false;
+	return true;
+}
+
+
 __forceinline__ __device__ bool in_frustum(int idx,
 	const float* orig_points,
 	const float* viewmatrix,
@@ -151,7 +164,8 @@ __forceinline__ __device__ bool in_frustum(int idx,
 	float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
 	p_view = transformPoint4x3(p_orig, viewmatrix);
 
-	if (p_view.z <= 0.2f)// || ((p_proj.x < -1.3 || p_proj.x > 1.3 || p_proj.y < -1.3 || p_proj.y > 1.3)))
+	// if (p_view.z <= 0.2f) // || ((p_proj.x < -1.3 || p_proj.x > 1.3 || p_proj.y < -1.3 || p_proj.y > 1.3)))
+	if (p_view.z <= 0.2f || p_proj.x < -1.3 || p_proj.x > 1.3 || p_proj.y < -1.3 || p_proj.y > 1.3)
 	{
 		if (prefiltered)
 		{
@@ -163,13 +177,125 @@ __forceinline__ __device__ bool in_frustum(int idx,
 	return true;
 }
 
+__forceinline__ __device__ bool front_facing(float3& n_view, float3& p_view, float* viewCos, bool prefiltered){
+	float dot = p_view.x * n_view.x + p_view.y * n_view.y + p_view.z * n_view.z;
+	bool cond = (dot > -0.00001);
+	if (cond)
+	{
+		if (prefiltered)
+		{
+			printf("Point is filtered although prefiltered is set. This shouldn't happen!");
+			__trap();
+		}
+		return false;
+	}
+	*viewCos = dot;
+	return true;
+}
+
+
+__forceinline__ __device__ float normalize(float* v) {
+    float mod = fmaxf(sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), 0.00000001);
+    v[0] /= mod;
+    v[1] /= mod;
+    v[2] /= mod;
+    return mod;
+}
+
+__forceinline__ __device__ bool local_homo(float3 p_view, float3 n_view, float fx, float fy, float3 ax0, float3 ax1, float* res)
+{
+	// project screen unit to tangent plane to calculate J
+    // view direction of screen unit
+	float2 p_prj = {p_view.x / p_view.z, p_view.y / p_view.z};
+	float S_fix = 1000, Svp = (fx + fy) / 2;
+	float dir_x0[3], dir_x1[3];
+    dir_x0[0] = p_prj.x + 1 / S_fix;
+    dir_x0[1] = p_prj.y;
+    dir_x0[2] = 1;
+    float dir_x0_mod = normalize(dir_x0);
+    dir_x1[0] = p_prj.x;
+    dir_x1[1] = p_prj.y + 1 / S_fix;
+    dir_x1[2] = 1;
+    float dir_x1_mod = normalize(dir_x1);
+
+    float prj_x0, prj_x1, thrsh_prj = 0.01;
+    prj_x0 = dir_x0[0] * n_view.x + dir_x0[1] * n_view.y + dir_x0[2] * n_view.z;
+    prj_x1 = dir_x1[0] * n_view.x + dir_x1[1] * n_view.y + dir_x1[2] * n_view.z;
+    bool cond_prj = (fabsf(prj_x0 / dir_x0_mod) < thrsh_prj) || (fabsf(prj_x1 / dir_x1_mod) < thrsh_prj);
+    if (cond_prj) return true;
+    
+
+    // projected screen unit
+    float t_temp, t_x0, t_x1, xu0[3], xu1[3], u0[3], u1[3], xu0_mod;
+    t_temp = p_view.x * n_view.x + p_view.y * n_view.y + p_view.z * n_view.z;
+    t_x0 = t_temp / prj_x0;
+    t_x1 = t_temp / prj_x1;
+	xu0[0] = dir_x0[0] * t_x0 - p_view.x;
+	xu0[1] = dir_x0[1] * t_x0 - p_view.y;
+	xu0[2] = dir_x0[2] * t_x0 - p_view.z;
+	xu1[0] = dir_x1[0] * t_x1 - p_view.x;
+	xu1[1] = dir_x1[1] * t_x1 - p_view.y;
+	xu1[2] = dir_x1[2] * t_x1 - p_view.z;
+
+
+    // tangent space unit
+	// original method in Surface Splatting:
+	xu0_mod = fmaxf(sqrtf(xu0[0] * xu0[0] + xu0[1] * xu0[1] + xu0[2] * xu0[2]), 0.00000001);
+	u0[0] = xu0[0] / xu0_mod;
+	u0[1] = xu0[1] / xu0_mod;
+	u0[2] = xu0[2] / xu0_mod;
+	u1[0] = u0[1] * n_view.z - u0[2] * n_view.y;
+	u1[1] = u0[2] * n_view.x - u0[0] * n_view.z;
+	u1[2] = u0[0] * n_view.y - u0[1] * n_view.x;
+
+	// using R inv viewspace as local tangent coordinates
+	u0[0] = ax0.x;
+	u0[1] = ax0.y;
+	u0[2] = ax0.z;
+	u1[0] = ax1.x;
+	u1[1] = ax1.y;
+	u1[2] = ax1.z;
+
+
+	float J_inv[4];
+    J_inv[0] = xu0[0] * u0[0] + xu0[1] * u0[1] + xu0[2] * u0[2];
+    J_inv[1] = xu1[0] * u0[0] + xu1[1] * u0[1] + xu1[2] * u0[2];
+    J_inv[2] = xu0[0] * u1[0] + xu0[1] * u1[1] + xu0[2] * u1[2];
+    J_inv[3] = xu1[0] * u1[0] + xu1[1] * u1[1] + xu1[2] * u1[2];
+
+    J_inv[0] /= (Svp / S_fix); // scale & scale back
+    J_inv[1] /= (Svp / S_fix);
+    J_inv[2] /= (Svp / S_fix);
+    J_inv[3] /= (Svp / S_fix);
+	
+	res[0] = J_inv[0];
+	res[1] = J_inv[1];
+	res[2] = J_inv[2];
+	res[3] = J_inv[3];
+	for (int i = 0; i < 3; i++) {
+		res[4 + i] = u0[i];
+		res[7 + i] = u1[i];
+	}
+	return false;
+	
+}
+
+__forceinline__ __device__ float3 depth_differencing(float2 pix_dif, float* Jinv_u0_u1) {
+	float dif_u[2] = {pix_dif.x * Jinv_u0_u1[0] + pix_dif.y * Jinv_u0_u1[1], 
+	                  pix_dif.x * Jinv_u0_u1[2] + pix_dif.y * Jinv_u0_u1[3]};
+	float3 pos_dif = {dif_u[0] * Jinv_u0_u1[4] + dif_u[1] * Jinv_u0_u1[7],
+					  dif_u[0] * Jinv_u0_u1[5] + dif_u[1] * Jinv_u0_u1[8],
+					  dif_u[0] * Jinv_u0_u1[6] + dif_u[1] * Jinv_u0_u1[9]};
+	return pos_dif;
+}
+
 #define CHECK_CUDA(A, debug) \
 A; if(debug) { \
 auto ret = cudaDeviceSynchronize(); \
 if (ret != cudaSuccess) { \
-std::cerr << "\n[CUDA ERROR] in " << __FILE__ << "\nLine " << __LINE__ << ": " << cudaGetErrorString(ret); \
+			std::cerr << "\n[CUDA ERROR] in " << __FILE__ << "\nLine " << __LINE__ << ": " << cudaGetErrorString(ret); \
 throw std::runtime_error(cudaGetErrorString(ret)); \
 } \
-}
+	}
 
 #endif

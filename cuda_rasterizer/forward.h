@@ -3,7 +3,7 @@
  * GRAPHDECO research group, https://team.inria.fr/graphdeco
  * All rights reserved.
  *
- * This software is free for non-commercial, research and evaluation use 
+ * This software is free for non-commercial, research and evaluation use
  * under the terms of the LICENSE.md file.
  *
  * For inquiries contact  george.drettakis@inria.fr
@@ -34,7 +34,10 @@ namespace FORWARD
 		const float* viewmatrix,
 		const float* projmatrix,
 		const glm::vec3* cam_pos,
+		const int *tile_mask,
 		const int W, int H,
+		const float cx, 
+		const float cy,
 		const float focal_x, float focal_y,
 		const float tan_fovx, float tan_fovy,
 		int* radii,
@@ -42,24 +45,48 @@ namespace FORWARD
 		float* depths,
 		float* cov3Ds,
 		float* colors,
+		float* normal,
 		float4* conic_opacity,
+		float* Jinv,
+		float* viewCos,
+		int* pid,
+		float3* pview,
 		const dim3 grid,
+		bool *active_mask,
 		uint32_t* tiles_touched,
 		bool prefiltered);
 
-	// Main rasterization method.
 	void render(
-		const dim3 grid, dim3 block,
+		const int* tile_indices,
+		const int tile_num,
+		const int tile_width,
+		dim3 block,
 		const uint2* ranges,
 		const uint32_t* point_list,
-		int W, int H,
+		int W, int H, 
+		const float cx, 
+		const float cy,
+		const float focal_x, const float focal_y,
 		const float2* points_xy_image,
 		const float* features,
+		const float* normal,
+		const float* depth,
 		const float4* conic_opacity,
+		const float* Jinv,
+		const int* pid,
+		const float3* pview,
 		float* final_T,
+		float* final_D,
+		float* final_C,
+		float* final_V,
 		uint32_t* n_contrib,
+		float* final_T_cut,
+		uint32_t* n_contrib_cut,
 		const float* bg_color,
-		float* out_color);
+		float* out_color,
+		float* out_normal,
+		float* out_depth,
+		float* out_opac);
 }
 
 

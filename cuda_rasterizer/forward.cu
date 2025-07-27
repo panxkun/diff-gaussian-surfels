@@ -77,7 +77,7 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 	// and 31 in "EWA Splatting" (Zwicker et al., 2002). 
 	// Additionally considers aspect / scaling of viewport.
 	// Transposes used to account for row-/column-major conventions.
-	float3 t = transformPoint4x3(mean, viewmatrix);
+		float3 t = mean;
 
 	const float limx = 1.3f * tan_fovx;
 	const float limy = 1.3f * tan_fovy;
@@ -112,19 +112,8 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 	return { float(cov[0][0]), float(cov[0][1]), float(cov[1][1]) };
 }
 
-// Forward method for converting scale and rotation properties of each
-// Gaussian to a 3D covariance matrix in world space. Also takes care
-// of quaternion normalization.
-__device__ void computeCov3D(const glm::vec3 scale, float mod, const glm::vec4 rot, float* cov3D)
-{
-	// Create scaling matrix
-	glm::mat3 S = glm::mat3(1.0f);
-	S[0][0] = mod * scale.x;
-	S[1][1] = mod * scale.y;
-	S[2][2] = mod * scale.z;
-
+__device__ glm::mat3 quaternion2rotmat(const glm::vec4 q) {
 	// Normalize quaternion to get valid rotation
-	glm::vec4 q = rot;// / glm::length(rot);
 	float r = q.x;
 	float x = q.y;
 	float y = q.z;
@@ -136,6 +125,20 @@ __device__ void computeCov3D(const glm::vec3 scale, float mod, const glm::vec4 r
 		2.f * (x * y + r * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z - r * x),
 		2.f * (x * z - r * y), 2.f * (y * z + r * x), 1.f - 2.f * (x * x + y * y)
 	);
+	return R;
+}
+
+
+// Forward method for converting scale and rotation properties of each
+// Gaussian to a 3D covariance matrix in world space. Also takes care
+// of quaternion normalization.
+__device__ void computeCov3D(const glm::vec3 scale, float mod, const glm::mat3 R, float* cov3D)
+{
+	// Create scaling matrix
+	glm::mat3 S = glm::mat3(1.0f);
+	S[0][0] = mod * scale.x;
+	S[1][1] = mod * scale.y;
+	S[2][2] = 0;
 
 	glm::mat3 M = S * R;
 
@@ -165,8 +168,10 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	const float* colors_precomp,
 	const float* viewmatrix,
 	const float* projmatrix,
+	const int* tile_mask,
 	const glm::vec3* cam_pos,
 	const int W, int H,
+	const float cx, const float cy,
 	const float tan_fovx, float tan_fovy,
 	const float focal_x, float focal_y,
 	int* radii,
@@ -174,8 +179,14 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float* depths,
 	float* cov3Ds,
 	float* rgb,
+	float* normal,
 	float4* conic_opacity,
+	float* Jinv,
+	float* viewCos,
+	int* pid,
+	float3* pview,
 	const dim3 grid,
+	bool *active_mask,
 	uint32_t* tiles_touched,
 	bool prefiltered)
 {
@@ -188,19 +199,44 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	radii[idx] = 0;
 	tiles_touched[idx] = 0;
 
-	// Perform near culling, quit if outside.
-	float3 p_view;
-	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
-		return;
 
 	// Transform point by projecting
 	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
 	float4 p_hom = transformPoint4x4(p_orig, projmatrix);
 	float p_w = 1.0f / (p_hom.w + 0.0000001f);
 	float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
+	float3 p_view = transformPoint4x3(p_orig, viewmatrix);
+
+	// Perform near culling, quit if outside.
+	float2 point_image = { ndc2Pix(p_proj.x, W, cx), ndc2Pix(p_proj.y, H, cy) };
+	if (!in_frustum(p_view.z, point_image, H, W)) return;
+
+	active_mask[idx] = true;
+
+	glm::mat3 R = quaternion2rotmat(rotations[idx]);
+
+		float3 n_view   = transformVec4x3({R[0][2], R[1][2], R[2][2]}, viewmatrix);
+		float3 ax0_view = transformVec4x3({R[0][0], R[1][0], R[2][0]}, viewmatrix);
+		float3 ax1_view = transformVec4x3({R[0][1], R[1][1], R[2][1]}, viewmatrix);
+		
+		if (!front_facing(n_view, p_view, &viewCos[idx], prefiltered)) 
+			return; // cull backfacing points
+		
+		normal[idx * 3 + 0] = n_view.x;
+		normal[idx * 3 + 1] = n_view.y;
+		normal[idx * 3 + 2] = n_view.z;
+
+		// compute local homography between two planes
+		float Jinv_u0_u1[10];
+		bool grazing = local_homo(p_view, n_view, focal_x, focal_y, ax0_view, ax1_view, Jinv_u0_u1);
+		if (grazing) 
+			return; // cull grazing-faced points
+		for (int i = 0; i < 10; i++) 
+			Jinv[idx * 10 + i] = Jinv_u0_u1[i];
+
 
 	// If 3D covariance matrix is precomputed, use it, otherwise compute
-	// from scaling and rotation parameters. 
+	// from scaling and rotation parameters.
 	const float* cov3D;
 	if (cov3D_precomp != nullptr)
 	{
@@ -208,16 +244,16 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	}
 	else
 	{
-		computeCov3D(scales[idx], scale_modifier, rotations[idx], cov3Ds + idx * 6);
+		computeCov3D(scales[idx], scale_modifier, R, cov3Ds + idx * 6);
 		cov3D = cov3Ds + idx * 6;
 	}
 
 	// Compute 2D screen-space covariance matrix
-	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
+	float3 cov = computeCov2D(p_view, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
 
 	// Invert covariance (EWA algorithm)
 	float det = (cov.x * cov.z - cov.y * cov.y);
-	if (det == 0.0f)
+	if (det == 0.0f) 
 		return;
 	float det_inv = 1.f / det;
 	float3 conic = { cov.z * det_inv, -cov.y * det_inv, cov.x * det_inv };
@@ -230,10 +266,10 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float lambda1 = mid + sqrt(max(0.1f, mid * mid - det));
 	float lambda2 = mid - sqrt(max(0.1f, mid * mid - det));
 	float my_radius = ceil(3.f * sqrt(max(lambda1, lambda2)));
-	float2 point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
+
 	uint2 rect_min, rect_max;
 	getRect(point_image, my_radius, rect_min, rect_max, grid);
-	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0)
+	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0) 
 		return;
 
 	// If colors have been precomputed, use them, otherwise convert
@@ -252,7 +288,16 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	points_xy_image[idx] = point_image;
 	// Inverse 2D covariance and opacity neatly pack into one float4
 	conic_opacity[idx] = { conic.x, conic.y, conic.z, opacities[idx] };
-	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
+	int tiles_touch = 0;
+	for (int x = rect_min.x; x < rect_max.x; x++)
+	{
+		for (int y = rect_min.y; y < rect_max.y; y++)
+		{
+			if (tile_mask[y * grid.x + x])
+				tiles_touch++;
+		}
+	}
+	tiles_touched[idx] = tiles_touch;
 }
 
 // Main rasterization method. Collaboratively works on one tile per
@@ -261,21 +306,44 @@ __global__ void preprocessCUDA(int P, int D, int M,
 template <uint32_t CHANNELS>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
+	const int *tile_indices,
+	const int tile_width,
 	const uint2* __restrict__ ranges,
 	const uint32_t* __restrict__ point_list,
-	int W, int H,
+	int W, int H, 
+	const float cx,
+	const float cy,
+	const float focal_x, const float focal_y,
 	const float2* __restrict__ points_xy_image,
 	const float* __restrict__ features,
+	const float* __restrict__ normal,
+	const float* __restrict__ depth,
 	const float4* __restrict__ conic_opacity,
+	const float* __restrict__ Jinv,
+	const int* __restrict__ pid,
+	const float3* __restrict__ pview,
 	float* __restrict__ final_T,
+	float* __restrict__ final_D,
+	float* __restrict__ final_C,
+	float* __restrict__ final_V,
 	uint32_t* __restrict__ n_contrib,
+	float* __restrict__ final_T_cut,
+	uint32_t* __restrict__ n_contrib_cut,
 	const float* __restrict__ bg_color,
-	float* __restrict__ out_color)
+	float* __restrict__ out_color,
+	float* __restrict__ out_normal,
+	float* __restrict__ out_depth,
+	float* __restrict__ out_opac)
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
+	const int block_id = block.group_index().x;
+	const int real_tile = tile_indices[block_id];
+	const int real_tile_x = real_tile % tile_width;
+	const int real_tile_y = real_tile / tile_width;
+
 	uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
-	uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	uint2 pix_min = {real_tile_x * BLOCK_X, real_tile_y * BLOCK_Y};
 	uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
 	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
 	uint32_t pix_id = W * pix.y + pix.x;
@@ -287,7 +355,7 @@ renderCUDA(
 	bool done = !inside;
 
 	// Load start/end range of IDs to process in bit sorted list.
-	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
+	uint2 range = ranges[real_tile];
 	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
 	int toDo = range.y - range.x;
 
@@ -295,12 +363,25 @@ renderCUDA(
 	__shared__ int collected_id[BLOCK_SIZE];
 	__shared__ float2 collected_xy[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+	__shared__ float collected_feature[CHANNELS * BLOCK_SIZE];
+	__shared__ float collected_depth[BLOCK_SIZE];
+	__shared__ float collected_normal[3 * BLOCK_SIZE];
+	__shared__ float collected_Jinv[10 * BLOCK_SIZE];
+	__shared__ int collected_pid[BLOCK_SIZE];
 
 	// Initialize helper variables
 	float T = 1.0f;
 	uint32_t contributor = 0;
 	uint32_t last_contributor = 0;
 	float C[CHANNELS] = { 0 };
+	float N[3] = { 0 };
+	float depth_first;
+	float D = 0;
+	float CUT = 0;
+	uint32_t blend_count = 0;
+	const int D_buffer_size = 128;
+	float D_buffer[D_buffer_size], W_buffer[D_buffer_size], depth_temp, axDif_buffer[D_buffer_size * 2], pid_buffer[D_buffer_size];
+
 
 	// Iterate over batches until all done or range is complete
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -318,6 +399,14 @@ renderCUDA(
 			collected_id[block.thread_rank()] = coll_id;
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
+			for (int i = 0; i < CHANNELS; i++) 
+				collected_feature[i * BLOCK_SIZE + block.thread_rank()] = features[coll_id * CHANNELS + i];
+			collected_depth[block.thread_rank()] = depth[coll_id];
+			for (int i = 0; i < 3; i++) 
+				collected_normal[i * BLOCK_SIZE + block.thread_rank()] = normal[coll_id * 3 + i];
+			for (int i = 0; i < 10; i++) 
+				collected_Jinv[i * BLOCK_SIZE + block.thread_rank()] = Jinv[coll_id * 10 + i];
+			collected_pid[block.thread_rank()] = pid[coll_id];
 		}
 		block.sync();
 
@@ -332,8 +421,9 @@ renderCUDA(
 			float2 xy = collected_xy[j];
 			float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 			float4 con_o = collected_conic_opacity[j];
-			float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-			if (power > 0.0f)
+			float dist = (con_o.x * d.x * d.x + con_o.z * d.y * d.y) + 2 * con_o.y * d.x * d.y;
+			float power = -0.5f * dist;
+			if (power > 0.0f) 
 				continue;
 
 			// Eq. (2) from 3D Gaussian splatting paper.
@@ -341,7 +431,7 @@ renderCUDA(
 			// and its exponential falloff from mean.
 			// Avoid numerical instabilities (see paper appendix). 
 			float alpha = min(0.99f, con_o.w * exp(power));
-			if (alpha < 1.0f / 255.0f)
+			if (alpha < 1.0f / 255.0f) 
 				continue;
 			float test_T = T * (1 - alpha);
 			if (test_T < 0.0001f)
@@ -349,11 +439,36 @@ renderCUDA(
 				done = true;
 				continue;
 			}
+			float w = alpha * T;			
+			
+			depth_temp = collected_depth[j];
+			float Jinv_temp[10];
+			for (int ch = 0; ch < 10; ch++) Jinv_temp[ch] = collected_Jinv[ch * BLOCK_SIZE + j];
+
+			float3 pos_dif = depth_differencing(d, Jinv_temp);
+
+			depth_temp -= pos_dif.z;
+			if (blend_count < D_buffer_size) {
+				axDif_buffer[blend_count * 2 + 0] = -pos_dif.x;
+				axDif_buffer[blend_count * 2 + 1] = -pos_dif.y;
+			}
+
+			D += depth_temp * w;
+			
+			if (blend_count < D_buffer_size && T > 0.1) {
+				D_buffer[blend_count] = depth_temp;
+				W_buffer[blend_count] = w;
+				pid_buffer[blend_count] = collected_pid[j];
+				blend_count++;
+			}
 
 			// Eq. (3) from 3D Gaussian splatting paper.
-			for (int ch = 0; ch < CHANNELS; ch++)
-				C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
-
+			for (int ch = 0; ch < CHANNELS; ch++) 
+				C[ch] += collected_feature[ch * BLOCK_SIZE + j] * w;
+			
+			for (int ch = 0; ch < 3; ch++) 
+				N[ch] += collected_normal[ch * BLOCK_SIZE + j] * w;
+			
 			T = test_T;
 
 			// Keep track of last range entry to update this
@@ -366,37 +481,82 @@ renderCUDA(
 	// rendering data to the frame and auxiliary buffers.
 	if (inside)
 	{
+		T = fminf(1 - 0.000001, T);
 		final_T[pix_id] = T;
 		n_contrib[pix_id] = last_contributor;
 		for (int ch = 0; ch < CHANNELS; ch++)
 			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
+
+		out_normal[0 * H * W + pix_id] = N[0];
+		out_normal[1 * H * W + pix_id] = N[1];
+		out_normal[2 * H * W + pix_id] = N[2];
+		out_depth[pix_id] =  D / (1 - T);
+		out_opac[pix_id] = 1 - T;
+		final_D[pix_id] = D;
 	}
 }
 
 void FORWARD::render(
-	const dim3 grid, dim3 block,
+	const int *tile_indices,
+	const int tile_num,
+	const int tile_width,
+	dim3 block,
 	const uint2* ranges,
 	const uint32_t* point_list,
-	int W, int H,
+	int W, int H, 
+	const float cx,
+	const float cy,
+	const float focal_x, const float focal_y,
 	const float2* means2D,
 	const float* colors,
+	const float* normal,
+	const float* depth,
 	const float4* conic_opacity,
+	const float* Jinv,
+	const int* pid,
+	const float3* pview,
 	float* final_T,
+	float* final_D,
+	float* final_C,
+	float* final_V,
 	uint32_t* n_contrib,
+	float* final_T_cut,
+	uint32_t* n_contrib_cut,
 	const float* bg_color,
-	float* out_color)
+	float* out_color,
+	float* out_normal,
+	float* out_depth,
+	float* out_opac)
 {
-	renderCUDA<NUM_CHANNELS> << <grid, block >> > (
+	dim3 grid{tile_num, 1, 1};
+	renderCUDA<NUM_CHANNELS><<<grid, block>>>(
+		tile_indices,
+		tile_width,
 		ranges,
 		point_list,
-		W, H,
+		W, H, 
+		cx, cy,
+		focal_x, focal_y,
 		means2D,
 		colors,
+		normal,
+		depth,
 		conic_opacity,
+		Jinv,
+		pid,
+		pview,
 		final_T,
+		final_D,
+		final_C,
+		final_V,
 		n_contrib,
+		final_T_cut,
+		n_contrib_cut,
 		bg_color,
-		out_color);
+		out_color, 
+		out_normal, 
+		out_depth, 
+		out_opac);
 }
 
 void FORWARD::preprocess(int P, int D, int M,
@@ -412,7 +572,10 @@ void FORWARD::preprocess(int P, int D, int M,
 	const float* viewmatrix,
 	const float* projmatrix,
 	const glm::vec3* cam_pos,
+	const int *tile_mask,
 	const int W, int H,
+	const float cx,
+	const float cy,
 	const float focal_x, float focal_y,
 	const float tan_fovx, float tan_fovy,
 	int* radii,
@@ -420,8 +583,14 @@ void FORWARD::preprocess(int P, int D, int M,
 	float* depths,
 	float* cov3Ds,
 	float* rgb,
+	float* normal,
 	float4* conic_opacity,
+	float* Jinv,
+	float* viewCos,
+	int* pid,
+	float3* pview,
 	const dim3 grid,
+	bool *active_mask,
 	uint32_t* tiles_touched,
 	bool prefiltered)
 {
@@ -438,8 +607,10 @@ void FORWARD::preprocess(int P, int D, int M,
 		colors_precomp,
 		viewmatrix, 
 		projmatrix,
+		tile_mask,
 		cam_pos,
 		W, H,
+		cx, cy,
 		tan_fovx, tan_fovy,
 		focal_x, focal_y,
 		radii,
@@ -447,8 +618,14 @@ void FORWARD::preprocess(int P, int D, int M,
 		depths,
 		cov3Ds,
 		rgb,
+		normal,
 		conic_opacity,
+		Jinv,
+		viewCos,
+		pid,
+		pview,
 		grid,
+		active_mask,
 		tiles_touched,
 		prefiltered
 		);
